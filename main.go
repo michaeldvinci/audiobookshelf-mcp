@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"time"
@@ -226,6 +227,97 @@ func absPOST(ctx context.Context, baseURL, token, path string, payload interface
 	return body, nil
 }
 
+func absDELETE(ctx context.Context, baseURL, token, path string) ([]byte, error) {
+	fullURL := strings.TrimSuffix(baseURL, "/") + path
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, fullURL, nil)
+	if err != nil {
+		return nil, fmt.Errorf("build request: %w", err)
+	}
+
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("call ABS API: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		body, _ := io.ReadAll(resp.Body)
+		return nil, fmt.Errorf("ABS API returned %s: %s", resp.Status, string(body))
+	}
+
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("read response: %w", err)
+	}
+
+	return body, nil
+}
+
+// libraryHandler wraps the generic library handler: when `q` is given it runs
+// GET /libraries/{id}/search?q=..., otherwise it behaves as before.
+func libraryHandler(subResources []string) func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	generic := createGETByIDWithSubResourceHandler("/libraries/%s", "library_id", subResources)
+	return func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		q := request.GetString("q", "")
+		if q == "" {
+			return generic(ctx, request)
+		}
+
+		baseURL, token, err := getABSConfig(request)
+		if err != nil {
+			return mcp.NewToolResultError(err.Error()), nil
+		}
+
+		libraryID, err := request.RequireString("library_id")
+		if err != nil {
+			return mcp.NewToolResultError(err.Error()), nil
+		}
+
+		path := fmt.Sprintf("/libraries/%s/search?q=%s", url.PathEscape(libraryID), url.QueryEscape(q))
+		body, err := absGET(ctx, baseURL, token, path)
+		if err != nil {
+			return mcp.NewToolResultError(err.Error()), nil
+		}
+
+		return mcp.NewToolResultText(string(body)), nil
+	}
+}
+
+// deletePodcastEpisodeHandler deletes an episode; hard=true also deletes the audio file.
+func deletePodcastEpisodeHandler(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	baseURL, token, err := getABSConfig(request)
+	if err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
+
+	podcastID, err := request.RequireString("podcast_id")
+	if err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
+
+	episodeID, err := request.RequireString("episode_id")
+	if err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
+
+	path := fmt.Sprintf("/podcasts/%s/episode/%s", url.PathEscape(podcastID), url.PathEscape(episodeID))
+	if request.GetBool("hard", false) {
+		path += "?hard=1"
+	}
+
+	body, err := absDELETE(ctx, baseURL, token, path)
+	if err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
+
+	return mcp.NewToolResultText(string(body)), nil
+}
+
 func main() {
 	// Create a new MCP server
 	s := server.NewMCPServer(
@@ -252,6 +344,7 @@ func main() {
 		mcp.WithBoolean("filterdata", mcp.Description("Include filter data for the library")),
 		mcp.WithBoolean("stats", mcp.Description("Include library statistics")),
 		mcp.WithBoolean("search", mcp.Description("Search the library items")),
+		mcp.WithString("q", mcp.Description("Search text; searches the library (e.g. find a podcast by name) via /search?q=. Takes precedence over the other sub-resource flags")),
 		mcp.WithBoolean("episode-downloads", mcp.Description("Include episode downloads for the library")),
 		mcp.WithBoolean("recent-episodes", mcp.Description("Include recent episodes for the library")),
 	)
@@ -380,6 +473,15 @@ func main() {
 	)
 	checkPodcastEpisodesTool := mcp.NewTool("check_podcast_episodes", checkPodcastEpisodesOpts...)
 
+	// Podcast episode deletion
+	deletePodcastEpisodeOpts := append(withABSAuth(),
+		mcp.WithDescription("DESTRUCTIVE: delete a podcast episode from Audiobookshelf. This cannot be undone. By default only the episode is removed from the library and the audio file stays on disk; with hard=true the audio file is also permanently deleted from disk."),
+		mcp.WithString("podcast_id", mcp.Required(), mcp.Description("Podcast library item ID")),
+		mcp.WithString("episode_id", mcp.Required(), mcp.Description("Episode ID to delete")),
+		mcp.WithBoolean("hard", mcp.Description("If true, also permanently delete the episode's audio file from disk (default false)")),
+	)
+	deletePodcastEpisodeTool := mcp.NewTool("delete_podcast_episode", deletePodcastEpisodeOpts...)
+
 	// Backup creation
 	createBackupOpts := append(withABSAuth(),
 		mcp.WithDescription("Create a server backup"),
@@ -457,7 +559,7 @@ func main() {
 
 	// Add ABS Libraries handlers
 	s.AddTool(librariesTool, createSimpleGETHandler("/libraries"))
-	s.AddTool(libraryTool, createGETByIDWithSubResourceHandler("/libraries/%s", "library_id", []string{
+	s.AddTool(libraryTool, libraryHandler([]string{
 		"items",
 		"authors",
 		"series",
@@ -770,6 +872,9 @@ func main() {
 
 		return mcp.NewToolResultText(string(body)), nil
 	})
+
+	// Add delete podcast episode handler
+	s.AddTool(deletePodcastEpisodeTool, deletePodcastEpisodeHandler)
 
 	// Add create backup handler
 	s.AddTool(createBackupTool, func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {

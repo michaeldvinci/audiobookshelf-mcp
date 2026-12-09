@@ -157,6 +157,7 @@ Add this to your Claude Desktop configuration file:
   - `stats=true` - Get library statistics
   - `episode-downloads=true` - Get episode downloads for the library
   - `recent-episodes=true` - Get recent episodes for the library
+  - `q=<text>` - Search the library (e.g. find a podcast by name) via `/libraries/{id}/search?q=`; takes precedence over the other flags
 - **create_library** - Create a new library
   - Required: `name`, `folders` (comma-separated paths), `media_type` (book or podcast)
   - Optional: `icon`, `provider`
@@ -217,6 +218,9 @@ Add this to your Claude Desktop configuration file:
   - `episode_id=<id>` - Get a specific episode by ID
 - **check_podcast_episodes** - Check for new episodes for a podcast
   - Required: `podcast_id`
+- **delete_podcast_episode** - **Destructive, cannot be undone.** Delete a podcast episode
+  - Required: `podcast_id` (library item ID), `episode_id`
+  - Optional: `hard` (boolean, default false) - when false only the episode is removed from the library and the audio file stays on disk; when true the audio file is also permanently deleted from disk
 
 ### Progress Tracking
 

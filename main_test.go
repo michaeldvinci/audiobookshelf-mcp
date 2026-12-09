@@ -322,6 +322,22 @@ func setupMockABSServer() *httptest.Server {
 		})
 	})
 
+	// Library search endpoint (echoes q) and podcast episode delete endpoint (echoes hard)
+	mux.HandleFunc("/api/libraries/lib1/search", func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(map[string]interface{}{"q": r.URL.Query().Get("q")})
+	})
+	mux.HandleFunc("/api/podcasts/pod1/episode/", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/podcasts/pod1/episode/ep1" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		if r.Method != http.MethodDelete {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		json.NewEncoder(w).Encode(map[string]string{"deleted": "ep1", "hard": r.URL.Query().Get("hard")})
+	})
+
 	return httptest.NewServer(mux)
 }
 
@@ -969,4 +985,92 @@ func TestCreateLibraryHandler(t *testing.T) {
 			}
 		})
 	}
+}
+
+func resultText(t *testing.T, result *mcp.CallToolResult) string {
+	t.Helper()
+	if len(result.Content) == 0 {
+		t.Fatal("expected content, got empty")
+	}
+	tc, ok := result.Content[0].(mcp.TextContent)
+	if !ok {
+		t.Fatalf("expected text content, got %T", result.Content[0])
+	}
+	return tc.Text
+}
+
+func TestDeletePodcastEpisodeHandler(t *testing.T) {
+	mockServer := setupMockABSServer()
+	defer mockServer.Close()
+
+	base := map[string]interface{}{"base_url": mockServer.URL, "token": "test-token", "podcast_id": "pod1", "episode_id": "ep1"}
+	with := func(extra map[string]interface{}) map[string]interface{} {
+		m := map[string]interface{}{}
+		for k, v := range base {
+			m[k] = v
+		}
+		for k, v := range extra {
+			m[k] = v
+		}
+		return m
+	}
+
+	tests := []struct {
+		name      string
+		params    map[string]interface{}
+		wantError bool
+		wantBody  string
+	}{
+		{"soft delete by default", base, false, `"hard":""`},
+		{"hard delete", with(map[string]interface{}{"hard": true}), false, `"hard":"1"`},
+		{"hard=false sends no hard flag", with(map[string]interface{}{"hard": false}), false, `"hard":""`},
+		{"missing episode_id", map[string]interface{}{"base_url": mockServer.URL, "token": "t", "podcast_id": "pod1"}, true, ""},
+		{"unknown episode", with(map[string]interface{}{"episode_id": "nope"}), true, ""},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result, err := deletePodcastEpisodeHandler(context.Background(), makeRequest(tt.params))
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if result.IsError != tt.wantError {
+				t.Fatalf("IsError=%v, want %v: %v", result.IsError, tt.wantError, result)
+			}
+			if !tt.wantError && !strings.Contains(resultText(t, result), tt.wantBody) {
+				t.Errorf("expected %s in body, got %s", tt.wantBody, resultText(t, result))
+			}
+		})
+	}
+}
+
+func TestLibraryHandlerSearchQuery(t *testing.T) {
+	mockServer := setupMockABSServer()
+	defer mockServer.Close()
+
+	handler := libraryHandler([]string{"items", "search"})
+
+	t.Run("q is URL-escaped and sent to /search", func(t *testing.T) {
+		result, err := handler(context.Background(), makeRequest(map[string]interface{}{
+			"base_url": mockServer.URL, "token": "t", "library_id": "lib1", "q": "my pod & co",
+		}))
+		if err != nil || result.IsError {
+			t.Fatalf("unexpected failure: %v %v", err, result)
+		}
+		if !strings.Contains(resultText(t, result), `"q":"my pod \u0026 co"`) {
+			t.Errorf("unexpected body: %s", resultText(t, result))
+		}
+	})
+
+	t.Run("without q falls back to generic behaviour", func(t *testing.T) {
+		result, err := handler(context.Background(), makeRequest(map[string]interface{}{
+			"base_url": mockServer.URL, "token": "t", "library_id": "lib1",
+		}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if result.IsError || !strings.Contains(resultText(t, result), "Test Library") {
+			t.Errorf("expected plain library fetch, got %s", resultText(t, result))
+		}
+	})
 }
