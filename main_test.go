@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -1073,4 +1074,115 @@ func TestLibraryHandlerSearchQuery(t *testing.T) {
 			t.Errorf("expected plain library fetch, got %s", resultText(t, result))
 		}
 	})
+}
+
+func TestDownloadPodcastEpisodes(t *testing.T) {
+	const feed = `{"podcast":{"episodes":[
+		{"title":"Alpha","guid":"g1","chapters":[],"enclosure":{"url":"https://cdn.example/a.mp3","type":"audio/mpeg"}},
+		{"title":"Beta Part One","guid":"g2","enclosure":{"url":"https://cdn.example/b1.mp3"}},
+		{"title":"Repeat","guid":"g3","enclosure":{"url":"https://cdn.example/r1.mp3"}},
+		{"title":"Repeat","guid":"g4","enclosure":{"url":"https://cdn.example/r2.mp3"}}
+	]}}`
+
+	tests := []struct {
+		name       string
+		args       map[string]interface{}
+		wantGUIDs  []string // nil means nothing may be queued
+		wantInText []string
+	}{
+		{
+			name:       "by title ignoring case and by enclosure url",
+			args:       map[string]interface{}{"titles": []interface{}{" alpha "}, "enclosure_urls": []interface{}{"https://cdn.example/r2.mp3"}},
+			wantGUIDs:  []string{"g1", "g4"},
+			wantInText: []string{"Queued 2", "Alpha", "Repeat"},
+		},
+		{
+			name:      "same episode selected twice is queued once",
+			args:      map[string]interface{}{"titles": []interface{}{"Alpha"}, "enclosure_urls": []interface{}{"https://cdn.example/a.mp3"}},
+			wantGUIDs: []string{"g1"},
+		},
+		{
+			name:       "partial title suggests matches and queues nothing",
+			args:       map[string]interface{}{"titles": []interface{}{"Alpha", "beta"}},
+			wantInText: []string{"Beta Part One", "https://cdn.example/b1.mp3", "Nothing was queued"},
+		},
+		{
+			name:       "duplicate title lists enclosure urls",
+			args:       map[string]interface{}{"titles": []interface{}{"Repeat"}},
+			wantInText: []string{"https://cdn.example/r1.mp3", "https://cdn.example/r2.mp3"},
+		},
+		{
+			name:       "unknown enclosure url",
+			args:       map[string]interface{}{"enclosure_urls": []interface{}{"https://cdn.example/nope.mp3"}},
+			wantInText: []string{"nope.mp3"},
+		},
+		{
+			name:       "no selectors",
+			args:       map[string]interface{}{},
+			wantInText: []string{"titles or enclosure_urls"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var posted []map[string]interface{}
+			var rssFeed string
+
+			mux := http.NewServeMux()
+			mux.HandleFunc("GET /api/items/li1", func(w http.ResponseWriter, r *http.Request) {
+				io.WriteString(w, `{"media":{"metadata":{"feedUrl":"https://feed.example/rss"}}}`)
+			})
+			mux.HandleFunc("POST /api/podcasts/feed", func(w http.ResponseWriter, r *http.Request) {
+				var body map[string]string
+				json.NewDecoder(r.Body).Decode(&body)
+				rssFeed = body["rssFeed"]
+				io.WriteString(w, feed)
+			})
+			mux.HandleFunc("POST /api/podcasts/li1/download-episodes", func(w http.ResponseWriter, r *http.Request) {
+				if err := json.NewDecoder(r.Body).Decode(&posted); err != nil {
+					t.Errorf("body is not a JSON array of objects: %v", err)
+				}
+				io.WriteString(w, "OK")
+			})
+			srv := httptest.NewServer(mux)
+			defer srv.Close()
+
+			tt.args["base_url"] = srv.URL
+			tt.args["token"] = "test-token"
+			tt.args["podcast_id"] = "li1"
+
+			result, err := downloadPodcastEpisodesHandler(context.Background(), makeRequest(tt.args))
+			if err != nil {
+				t.Fatalf("handler error: %v", err)
+			}
+			text := result.Content[0].(mcp.TextContent).Text
+
+			var guids []string
+			for _, ep := range posted {
+				guids = append(guids, fmt.Sprint(ep["guid"]))
+				if enc, ok := ep["enclosure"].(map[string]interface{}); !ok || enc["url"] == "" {
+					t.Errorf("episode posted without enclosure.url: %v", ep)
+				}
+			}
+			if fmt.Sprint(guids) != fmt.Sprint(tt.wantGUIDs) {
+				t.Errorf("queued %v, want %v (result: %s)", guids, tt.wantGUIDs, text)
+			}
+			if result.IsError != (tt.wantGUIDs == nil) {
+				t.Errorf("IsError = %v, result: %s", result.IsError, text)
+			}
+			if tt.wantGUIDs != nil {
+				if rssFeed != "https://feed.example/rss" {
+					t.Errorf("rssFeed = %q", rssFeed)
+				}
+				if _, ok := posted[0]["chapters"]; tt.wantGUIDs[0] == "g1" && !ok {
+					t.Errorf("episode object not passed through verbatim: %v", posted[0])
+				}
+			}
+			for _, want := range tt.wantInText {
+				if !strings.Contains(text, want) {
+					t.Errorf("result missing %q: %s", want, text)
+				}
+			}
+		})
+	}
 }

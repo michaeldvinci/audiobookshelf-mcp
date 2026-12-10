@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -18,6 +19,12 @@ import (
 
 var httpClient = &http.Client{
 	Timeout: 10 * time.Second,
+}
+
+// The ABS server fetches and parses the whole RSS feed before replying, which
+// can take well over the default timeout for podcasts with many episodes.
+var feedClient = &http.Client{
+	Timeout: 60 * time.Second,
 }
 
 func getEnvOrParam(paramValue, envKey string) string {
@@ -187,6 +194,10 @@ func absGET(ctx context.Context, baseURL, token, path string) ([]byte, error) {
 }
 
 func absPOST(ctx context.Context, baseURL, token, path string, payload interface{}) ([]byte, error) {
+	return absPOSTWithClient(ctx, httpClient, baseURL, token, path, payload)
+}
+
+func absPOSTWithClient(ctx context.Context, client *http.Client, baseURL, token, path string, payload interface{}) ([]byte, error) {
 	fullURL := strings.TrimSuffix(baseURL, "/") + path
 
 	var bodyReader io.Reader
@@ -208,7 +219,7 @@ func absPOST(ctx context.Context, baseURL, token, path string, payload interface
 	}
 	req.Header.Set("Content-Type", "application/json")
 
-	resp, err := httpClient.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("call ABS API: %w", err)
 	}
@@ -316,6 +327,170 @@ func deletePodcastEpisodeHandler(ctx context.Context, request mcp.CallToolReques
 	}
 
 	return mcp.NewToolResultText(string(body)), nil
+}
+
+const maxEpisodeSuggestions = 20
+
+type feedEpisode struct {
+	title, url string
+	raw        json.RawMessage // posted back to ABS exactly as the feed returned it
+}
+
+func fetchFeedEpisodes(ctx context.Context, baseURL, token, podcastID string) ([]feedEpisode, error) {
+	body, err := absGET(ctx, baseURL, token, "/items/"+url.PathEscape(podcastID))
+	if err != nil {
+		return nil, err
+	}
+	var item struct {
+		Media struct {
+			Metadata struct {
+				FeedURL string `json:"feedUrl"`
+			} `json:"metadata"`
+		} `json:"media"`
+	}
+	if err := json.Unmarshal(body, &item); err != nil {
+		return nil, fmt.Errorf("parse library item: %w", err)
+	}
+	if item.Media.Metadata.FeedURL == "" {
+		return nil, fmt.Errorf("library item %s has no podcast feed URL", podcastID)
+	}
+
+	body, err = absPOSTWithClient(ctx, feedClient, baseURL, token, "/podcasts/feed",
+		map[string]string{"rssFeed": item.Media.Metadata.FeedURL})
+	if err != nil {
+		return nil, err
+	}
+	var feed struct {
+		Podcast struct {
+			Episodes []json.RawMessage `json:"episodes"`
+		} `json:"podcast"`
+	}
+	if err := json.Unmarshal(body, &feed); err != nil {
+		return nil, fmt.Errorf("parse podcast feed: %w", err)
+	}
+
+	var episodes []feedEpisode
+	for _, raw := range feed.Podcast.Episodes {
+		var ep struct {
+			Title     string `json:"title"`
+			Enclosure struct {
+				URL string `json:"url"`
+			} `json:"enclosure"`
+		}
+		if err := json.Unmarshal(raw, &ep); err != nil {
+			return nil, fmt.Errorf("parse feed episode: %w", err)
+		}
+		if ep.Enclosure.URL != "" {
+			episodes = append(episodes, feedEpisode{title: ep.Title, url: ep.Enclosure.URL, raw: raw})
+		}
+	}
+	return episodes, nil
+}
+
+func describeEpisodes(episodes []feedEpisode) string {
+	var b strings.Builder
+	for i, ep := range episodes {
+		if i == maxEpisodeSuggestions {
+			fmt.Fprintf(&b, "\n  ... and %d more", len(episodes)-i)
+			break
+		}
+		fmt.Fprintf(&b, "\n  %q %s", ep.title, ep.url)
+	}
+	return b.String()
+}
+
+// selectEpisodes resolves every selector to exactly one feed episode. Any
+// selector that cannot be resolved is reported and nothing is selected.
+func selectEpisodes(episodes []feedEpisode, titles, urls []string) ([]feedEpisode, error) {
+	var selected []feedEpisode
+	var problems []string
+	seen := map[string]bool{}
+	add := func(ep feedEpisode) {
+		if !seen[ep.url] {
+			seen[ep.url] = true
+			selected = append(selected, ep)
+		}
+	}
+
+	for _, title := range titles {
+		want := strings.ToLower(strings.TrimSpace(title))
+		var exact, partial []feedEpisode
+		for _, ep := range episodes {
+			got := strings.ToLower(strings.TrimSpace(ep.title))
+			if want != "" && got == want {
+				exact = append(exact, ep)
+			} else if want != "" && strings.Contains(got, want) {
+				partial = append(partial, ep)
+			}
+		}
+		switch {
+		case len(exact) == 1:
+			add(exact[0])
+		case len(exact) > 1:
+			problems = append(problems, fmt.Sprintf("title %q matches %d episodes, use enclosure_urls:%s", title, len(exact), describeEpisodes(exact)))
+		case len(partial) > 0:
+			problems = append(problems, fmt.Sprintf("no episode titled %q, titles containing it:%s", title, describeEpisodes(partial)))
+		default:
+			problems = append(problems, fmt.Sprintf("no episode titled %q", title))
+		}
+	}
+
+	for _, u := range urls {
+		i := slices.IndexFunc(episodes, func(ep feedEpisode) bool { return ep.url == u })
+		if i < 0 {
+			problems = append(problems, fmt.Sprintf("no episode with enclosure URL %q", u))
+			continue
+		}
+		add(episodes[i])
+	}
+
+	if len(problems) > 0 {
+		return nil, fmt.Errorf("Nothing was queued.\n%s", strings.Join(problems, "\n"))
+	}
+	return selected, nil
+}
+
+func downloadPodcastEpisodesHandler(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	baseURL, token, err := getABSConfig(request)
+	if err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
+
+	podcastID, err := request.RequireString("podcast_id")
+	if err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
+
+	titles := request.GetStringSlice("titles", nil)
+	urls := request.GetStringSlice("enclosure_urls", nil)
+	if len(titles) == 0 && len(urls) == 0 {
+		return mcp.NewToolResultError("titles or enclosure_urls is required"), nil
+	}
+
+	episodes, err := fetchFeedEpisodes(ctx, baseURL, token, podcastID)
+	if err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
+
+	selected, err := selectEpisodes(episodes, titles, urls)
+	if err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
+
+	payload := make([]json.RawMessage, len(selected))
+	for i, ep := range selected {
+		payload[i] = ep.raw
+	}
+	if _, err := absPOST(ctx, baseURL, token, fmt.Sprintf("/podcasts/%s/download-episodes", url.PathEscape(podcastID)), payload); err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "Queued %d episode(s) for download:", len(selected))
+	for _, ep := range selected {
+		fmt.Fprintf(&b, "\n  %q %s", ep.title, ep.url)
+	}
+	return mcp.NewToolResultText(b.String()), nil
 }
 
 func main() {
@@ -465,6 +640,18 @@ func main() {
 		mcp.WithString("episode_id", mcp.Description("Episode ID (for podcast episodes)")),
 	)
 	addToPlaylistTool := mcp.NewTool("add_to_playlist", addToPlaylistOpts...)
+
+	// Podcast episode download
+	downloadPodcastEpisodesOpts := append(withABSAuth(),
+		mcp.WithDescription("Queue episodes from a podcast's RSS feed for download (admin only). "+
+			"Select episodes by exact title (case-insensitive) or enclosure URL. "+
+			"If any selector does not match exactly one episode, nothing is queued; a partial title returns the matching episodes, "+
+			"so it can be used to search the feed. Does not check whether an episode is already downloaded."),
+		mcp.WithString("podcast_id", mcp.Required(), mcp.Description("Library item ID of the podcast")),
+		mcp.WithArray("titles", mcp.WithStringItems(), mcp.Description("Episode titles to download")),
+		mcp.WithArray("enclosure_urls", mcp.WithStringItems(), mcp.Description("Episode enclosure (audio file) URLs to download")),
+	)
+	downloadPodcastEpisodesTool := mcp.NewTool("download_podcast_episodes", downloadPodcastEpisodesOpts...)
 
 	// Podcast check new episodes
 	checkPodcastEpisodesOpts := append(withABSAuth(),
@@ -852,6 +1039,8 @@ func main() {
 
 		return mcp.NewToolResultText(string(body)), nil
 	})
+
+	s.AddTool(downloadPodcastEpisodesTool, downloadPodcastEpisodesHandler)
 
 	// Add Podcast check episodes handler
 	s.AddTool(checkPodcastEpisodesTool, func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {

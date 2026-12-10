@@ -216,6 +216,10 @@ Add this to your Claude Desktop configuration file:
   - `downloads=true` - Get downloads for the podcast
   - `search-episode=true` - Search for episodes in the podcast
   - `episode_id=<id>` - Get a specific episode by ID
+- **download_podcast_episodes** - Queue episodes from a podcast's RSS feed for download (admin only)
+  - Required: `podcast_id` (library item ID), plus `titles` and/or `enclosure_urls` (arrays of strings)
+  - Titles must match exactly (case-insensitive). A partial title queues nothing and returns the matching episodes with their enclosure URLs
+  - Does not check whether an episode is already downloaded
 - **check_podcast_episodes** - Check for new episodes for a podcast
   - Required: `podcast_id`
 - **delete_podcast_episode** - **Destructive, cannot be undone.** Delete a podcast episode
