@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -32,7 +33,7 @@ func setupMockABSServer() *httptest.Server {
 	mux.HandleFunc("/status", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		json.NewEncoder(w).Encode(map[string]interface{}{
-			"isInit": true,
+			"isInit":   true,
 			"language": "en-us",
 		})
 	})
@@ -89,7 +90,7 @@ func setupMockABSServer() *httptest.Server {
 			// Base library info
 			w.WriteHeader(http.StatusOK)
 			json.NewEncoder(w).Encode(map[string]interface{}{
-				"id": libraryID,
+				"id":   libraryID,
 				"name": "Test Library",
 			})
 			return
@@ -100,8 +101,8 @@ func setupMockABSServer() *httptest.Server {
 		w.WriteHeader(http.StatusOK)
 		json.NewEncoder(w).Encode(map[string]interface{}{
 			"libraryId": libraryID,
-			"resource": subResource,
-			"data": []interface{}{},
+			"resource":  subResource,
+			"data":      []interface{}{},
 		})
 	})
 
@@ -112,7 +113,7 @@ func setupMockABSServer() *httptest.Server {
 
 		w.WriteHeader(http.StatusOK)
 		json.NewEncoder(w).Encode(map[string]interface{}{
-			"id": parts[0],
+			"id":   parts[0],
 			"type": "book",
 		})
 	})
@@ -130,7 +131,7 @@ func setupMockABSServer() *httptest.Server {
 
 		w.WriteHeader(http.StatusOK)
 		json.NewEncoder(w).Encode(map[string]interface{}{
-			"id": parts[0],
+			"id":   parts[0],
 			"name": "Test Author",
 		})
 	})
@@ -140,7 +141,7 @@ func setupMockABSServer() *httptest.Server {
 		seriesID := strings.TrimPrefix(r.URL.Path, "/api/series/")
 		w.WriteHeader(http.StatusOK)
 		json.NewEncoder(w).Encode(map[string]interface{}{
-			"id": seriesID,
+			"id":   seriesID,
 			"name": "Test Series",
 		})
 	})
@@ -169,7 +170,7 @@ func setupMockABSServer() *httptest.Server {
 		if len(parts) == 1 {
 			w.WriteHeader(http.StatusOK)
 			json.NewEncoder(w).Encode(map[string]interface{}{
-				"id": parts[0],
+				"id":       parts[0],
 				"username": "testuser",
 			})
 			return
@@ -177,7 +178,7 @@ func setupMockABSServer() *httptest.Server {
 
 		w.WriteHeader(http.StatusOK)
 		json.NewEncoder(w).Encode(map[string]interface{}{
-			"userId": parts[0],
+			"userId":   parts[0],
 			"resource": parts[1],
 		})
 	})
@@ -186,7 +187,7 @@ func setupMockABSServer() *httptest.Server {
 	mux.HandleFunc("/api/me", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		json.NewEncoder(w).Encode(map[string]interface{}{
-			"id": "current-user",
+			"id":       "current-user",
 			"username": "me",
 		})
 	})
@@ -213,6 +214,12 @@ func setupMockABSServer() *httptest.Server {
 	})
 
 	mux.HandleFunc("/api/me/progress/", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPatch {
+			var body map[string]interface{}
+			json.NewDecoder(r.Body).Decode(&body)
+			json.NewEncoder(w).Encode(map[string]interface{}{"path": r.URL.Path, "body": body})
+			return
+		}
 		w.WriteHeader(http.StatusOK)
 		json.NewEncoder(w).Encode(map[string]interface{}{
 			"progress": 0.5,
@@ -302,7 +309,7 @@ func setupMockABSServer() *httptest.Server {
 	mux.HandleFunc("/api/authorize", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		json.NewEncoder(w).Encode(map[string]interface{}{
-			"user": map[string]string{"id": "user1"},
+			"user":   map[string]string{"id": "user1"},
 			"server": map[string]string{"version": "2.0.0"},
 		})
 	})
@@ -354,32 +361,32 @@ func makeRequest(params map[string]interface{}) mcp.CallToolRequest {
 
 func TestGetEnvOrParam(t *testing.T) {
 	tests := []struct {
-		name      string
+		name       string
 		paramValue string
-		envKey    string
-		envValue  string
-		expected  string
+		envKey     string
+		envValue   string
+		expected   string
 	}{
 		{
-			name:      "prefer param over env",
+			name:       "prefer param over env",
 			paramValue: "param_value",
-			envKey:    "TEST_KEY",
-			envValue:  "env_value",
-			expected:  "param_value",
+			envKey:     "TEST_KEY",
+			envValue:   "env_value",
+			expected:   "param_value",
 		},
 		{
-			name:      "use env when param empty",
+			name:       "use env when param empty",
 			paramValue: "",
-			envKey:    "TEST_KEY",
-			envValue:  "env_value",
-			expected:  "env_value",
+			envKey:     "TEST_KEY",
+			envValue:   "env_value",
+			expected:   "env_value",
 		},
 		{
-			name:      "return empty when both empty",
+			name:       "return empty when both empty",
 			paramValue: "",
-			envKey:    "TEST_KEY",
-			envValue:  "",
-			expected:  "",
+			envKey:     "TEST_KEY",
+			envValue:   "",
+			expected:   "",
 		},
 	}
 
@@ -417,10 +424,10 @@ func TestGetABSConfig(t *testing.T) {
 			expectedURL: "https://abs.example.com/api",
 		},
 		{
-			name: "use env vars",
-			params: map[string]interface{}{},
-			envBaseURL: "https://env.example.com",
-			envToken: "env-token",
+			name:        "use env vars",
+			params:      map[string]interface{}{},
+			envBaseURL:  "https://env.example.com",
+			envToken:    "env-token",
 			expectError: false,
 			expectedURL: "https://env.example.com/api",
 		},
@@ -484,8 +491,8 @@ func TestABSGET(t *testing.T) {
 		checkBody   func([]byte) error
 	}{
 		{
-			name: "successful GET request",
-			path: "/ping",
+			name:        "successful GET request",
+			path:        "/ping",
 			expectError: false,
 			checkBody: func(body []byte) error {
 				if !strings.Contains(string(body), "success") {
@@ -495,8 +502,8 @@ func TestABSGET(t *testing.T) {
 			},
 		},
 		{
-			name: "libraries endpoint",
-			path: "/api/libraries",
+			name:        "libraries endpoint",
+			path:        "/api/libraries",
 			expectError: false,
 			checkBody: func(body []byte) error {
 				if !strings.Contains(string(body), "libraries") {
@@ -506,8 +513,8 @@ func TestABSGET(t *testing.T) {
 			},
 		},
 		{
-			name: "404 endpoint",
-			path: "/api/nonexistent",
+			name:        "404 endpoint",
+			path:        "/api/nonexistent",
 			expectError: true,
 		},
 	}
@@ -549,7 +556,7 @@ func TestEndpointHandlers(t *testing.T) {
 		checkResult func(*mcp.CallToolResult) error
 	}{
 		{
-			name: "libraries handler",
+			name:    "libraries handler",
 			handler: createSimpleGETHandler("/libraries"),
 			params: map[string]interface{}{
 				"base_url": baseURL,
@@ -564,7 +571,7 @@ func TestEndpointHandlers(t *testing.T) {
 			},
 		},
 		{
-			name: "library by ID handler",
+			name:    "library by ID handler",
 			handler: createGETByIDHandler("/libraries/%s", "library_id"),
 			params: map[string]interface{}{
 				"base_url":   baseURL,
@@ -580,7 +587,7 @@ func TestEndpointHandlers(t *testing.T) {
 			},
 		},
 		{
-			name: "author handler",
+			name:    "author handler",
 			handler: createGETByIDHandler("/authors/%s", "author_id"),
 			params: map[string]interface{}{
 				"base_url":  baseURL,
@@ -590,7 +597,7 @@ func TestEndpointHandlers(t *testing.T) {
 			expectError: false,
 		},
 		{
-			name: "series handler",
+			name:    "series handler",
 			handler: createGETByIDHandler("/series/%s", "series_id"),
 			params: map[string]interface{}{
 				"base_url":  baseURL,
@@ -600,7 +607,7 @@ func TestEndpointHandlers(t *testing.T) {
 			expectError: false,
 		},
 		{
-			name: "users handler",
+			name:    "users handler",
 			handler: createSimpleGETHandler("/users"),
 			params: map[string]interface{}{
 				"base_url": baseURL,
@@ -609,7 +616,7 @@ func TestEndpointHandlers(t *testing.T) {
 			expectError: false,
 		},
 		{
-			name: "tags handler",
+			name:    "tags handler",
 			handler: createSimpleGETHandler("/tags"),
 			params: map[string]interface{}{
 				"base_url": baseURL,
@@ -618,7 +625,7 @@ func TestEndpointHandlers(t *testing.T) {
 			expectError: false,
 		},
 		{
-			name: "genres handler",
+			name:    "genres handler",
 			handler: createSimpleGETHandler("/genres"),
 			params: map[string]interface{}{
 				"base_url": baseURL,
@@ -627,7 +634,7 @@ func TestEndpointHandlers(t *testing.T) {
 			expectError: false,
 		},
 		{
-			name: "missing required ID parameter",
+			name:    "missing required ID parameter",
 			handler: createGETByIDHandler("/libraries/%s", "library_id"),
 			params: map[string]interface{}{
 				"base_url": baseURL,
@@ -713,9 +720,9 @@ func TestSubResourceHandlers(t *testing.T) {
 			idParamName:  "user_id",
 			subResources: []string{"listening-sessions", "listening-stats"},
 			params: map[string]interface{}{
-				"base_url":          baseURL,
-				"token":             "test-token",
-				"user_id":           "user123",
+				"base_url":           baseURL,
+				"token":              "test-token",
+				"user_id":            "user123",
 				"listening-sessions": true,
 			},
 			expectedInPath: "listening-sessions",
@@ -1182,6 +1189,62 @@ func TestDownloadPodcastEpisodes(t *testing.T) {
 				if !strings.Contains(text, want) {
 					t.Errorf("result missing %q: %s", want, text)
 				}
+			}
+		})
+	}
+}
+
+func TestUpdateProgressHandler(t *testing.T) {
+	mockServer := setupMockABSServer()
+	defer mockServer.Close()
+
+	base := func(extra map[string]interface{}) map[string]interface{} {
+		m := map[string]interface{}{"base_url": mockServer.URL, "token": "t", "item_id": "item1"}
+		for k, v := range extra {
+			m[k] = v
+		}
+		return m
+	}
+
+	tests := []struct {
+		name      string
+		params    map[string]interface{}
+		wantError bool
+		wantPath  string
+		wantBody  map[string]interface{}
+	}{
+		{"book position", base(map[string]interface{}{"progress": 90.0}), false, "/api/me/progress/item1", map[string]interface{}{"currentTime": 90.0}},
+		{"episode finished", base(map[string]interface{}{"episode_id": "ep1", "is_finished": true}), false, "/api/me/progress/item1/ep1", map[string]interface{}{"isFinished": true}},
+		{"episode unfinished", base(map[string]interface{}{"episode_id": "ep1", "is_finished": false}), false, "/api/me/progress/item1/ep1", map[string]interface{}{"isFinished": false}},
+		{"position with duration", base(map[string]interface{}{"episode_id": "ep1", "progress": 10.0, "duration": 100.0}), false, "/api/me/progress/item1/ep1", map[string]interface{}{"currentTime": 10.0, "duration": 100.0}},
+		{"nothing to update", base(nil), true, "", nil},
+		{"missing item_id", map[string]interface{}{"base_url": mockServer.URL, "token": "t", "is_finished": true}, true, "", nil},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result, err := updateProgressHandler(context.Background(), makeRequest(tt.params))
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if result.IsError != tt.wantError {
+				t.Fatalf("IsError=%v, want %v: %v", result.IsError, tt.wantError, result)
+			}
+			if tt.wantError {
+				return
+			}
+			var got struct {
+				Path string                 `json:"path"`
+				Body map[string]interface{} `json:"body"`
+			}
+			if err := json.Unmarshal([]byte(resultText(t, result)), &got); err != nil {
+				t.Fatal(err)
+			}
+			if got.Path != tt.wantPath {
+				t.Errorf("path=%q, want %q", got.Path, tt.wantPath)
+			}
+			if !reflect.DeepEqual(got.Body, tt.wantBody) {
+				t.Errorf("body=%v, want %v", got.Body, tt.wantBody)
 			}
 		})
 	}

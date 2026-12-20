@@ -238,6 +238,47 @@ func absPOSTWithClient(ctx context.Context, client *http.Client, baseURL, token,
 	return body, nil
 }
 
+func absPATCH(ctx context.Context, baseURL, token, path string, payload interface{}) ([]byte, error) {
+	fullURL := strings.TrimSuffix(baseURL, "/") + path
+
+	var bodyReader io.Reader
+	if payload != nil {
+		jsonData, err := json.Marshal(payload)
+		if err != nil {
+			return nil, fmt.Errorf("marshal payload: %w", err)
+		}
+		bodyReader = bytes.NewBuffer(jsonData)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPatch, fullURL, bodyReader)
+	if err != nil {
+		return nil, fmt.Errorf("build request: %w", err)
+	}
+
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("call ABS API: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		body, _ := io.ReadAll(resp.Body)
+		return nil, fmt.Errorf("ABS API returned %s: %s", resp.Status, string(body))
+	}
+
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("read response: %w", err)
+	}
+
+	return body, nil
+}
+
 func absDELETE(ctx context.Context, baseURL, token, path string) ([]byte, error) {
 	fullURL := strings.TrimSuffix(baseURL, "/") + path
 
@@ -493,6 +534,49 @@ func downloadPodcastEpisodesHandler(ctx context.Context, request mcp.CallToolReq
 	return mcp.NewToolResultText(b.String()), nil
 }
 
+func updateProgressHandler(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	baseURL, token, err := getABSConfig(request)
+	if err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
+
+	itemID, err := request.RequireString("item_id")
+	if err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
+
+	args := request.GetArguments()
+	_, hasProgress := args["progress"]
+	_, hasFinished := args["is_finished"]
+	if !hasProgress && !hasFinished {
+		return mcp.NewToolResultError("at least one of progress or is_finished is required"), nil
+	}
+
+	payload := map[string]interface{}{}
+	if hasProgress {
+		payload["currentTime"] = request.GetFloat("progress", 0)
+	}
+	if duration := request.GetFloat("duration", 0); duration > 0 {
+		payload["duration"] = duration
+	}
+	if hasFinished {
+		payload["isFinished"] = request.GetBool("is_finished", false)
+	}
+
+	// ABS: PATCH /api/me/progress/{libraryItemId}[/{episodeId}]
+	path := "/me/progress/" + url.PathEscape(itemID)
+	if episodeID := request.GetString("episode_id", ""); episodeID != "" {
+		path += "/" + url.PathEscape(episodeID)
+	}
+
+	body, err := absPATCH(ctx, baseURL, token, path, payload)
+	if err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
+
+	return mcp.NewToolResultText(string(body)), nil
+}
+
 func main() {
 	// Create a new MCP server
 	s := server.NewMCPServer(
@@ -679,9 +763,9 @@ func main() {
 	updateProgressOpts := append(withABSAuth(),
 		mcp.WithDescription("Update listening progress for a media item"),
 		mcp.WithString("item_id", mcp.Required(), mcp.Description("Library item ID")),
-		mcp.WithNumber("progress", mcp.Required(), mcp.Description("Progress in seconds")),
+		mcp.WithNumber("progress", mcp.Description("Current position in seconds (optional if is_finished is given)")),
 		mcp.WithNumber("duration", mcp.Description("Total duration in seconds")),
-		mcp.WithBoolean("is_finished", mcp.Description("Mark as finished")),
+		mcp.WithBoolean("is_finished", mcp.Description("Mark as finished (true) or unfinished (false); sent explicitly when provided")),
 		mcp.WithString("episode_id", mcp.Description("Episode ID (for podcasts)")),
 	)
 	updateProgressTool := mcp.NewTool("update_progress", updateProgressOpts...)
@@ -1081,46 +1165,7 @@ func main() {
 	})
 
 	// Add progress tracking handler
-	s.AddTool(updateProgressTool, func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		baseURL, token, err := getABSConfig(request)
-		if err != nil {
-			return mcp.NewToolResultError(err.Error()), nil
-		}
-
-		itemID, err := request.RequireString("item_id")
-		if err != nil {
-			return mcp.NewToolResultError(err.Error()), nil
-		}
-
-		progress, err := request.RequireFloat("progress")
-		if err != nil {
-			return mcp.NewToolResultError(err.Error()), nil
-		}
-
-		payload := map[string]interface{}{
-			"libraryItemId": itemID,
-			"currentTime":   progress,
-		}
-
-		if duration := request.GetFloat("duration", 0); duration > 0 {
-			payload["duration"] = duration
-		}
-
-		if isFinished := request.GetBool("is_finished", false); isFinished {
-			payload["isFinished"] = true
-		}
-
-		if episodeID := request.GetString("episode_id", ""); episodeID != "" {
-			payload["episodeId"] = episodeID
-		}
-
-		body, err := absPOST(ctx, baseURL, token, "/me/progress", payload)
-		if err != nil {
-			return mcp.NewToolResultError(err.Error()), nil
-		}
-
-		return mcp.NewToolResultText(string(body)), nil
-	})
+	s.AddTool(updateProgressTool, updateProgressHandler)
 
 	// Add Server status/health handlers (these are at root level, not /api)
 	s.AddTool(pingTool, createRootGETHandler("/ping"))

@@ -229,8 +229,9 @@ Add this to your Claude Desktop configuration file:
 ### Progress Tracking
 
 - **update_progress** - Update listening progress for a media item
-  - Required: `item_id`, `progress` (in seconds)
-  - Optional: `duration` (in seconds), `is_finished` (boolean), `episode_id` (for podcasts)
+  - Required: `item_id`, plus at least one of `progress` (position in seconds) or `is_finished`
+  - Optional: `duration` (in seconds), `is_finished` (boolean; `true` marks finished, `false` marks unfinished), `episode_id` (for podcasts)
+  - Calls `PATCH /api/me/progress/{item_id}` (books) or `PATCH /api/me/progress/{item_id}/{episode_id}` (podcast episodes)
 
 ### Backups
 
